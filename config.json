@@ -1,0 +1,47 @@
+{
+  "model": "gemini-4-hydrogen-medium",
+  "repositories": [
+    "D:\\projects\\Jobs Search\\job-agent",
+    "D:\\projects\\knowledge Graph",
+    "D:\\projects\\Awrady",
+    "D:\\projects\\Career-Portfolio",
+    "D:\\projects\\Wesh-w-Dahr"
+  ],
+  "weekly_schedule": {
+    "Saturday": [
+      "D:\\projects\\Wesh-w-Dahr"
+    ],
+    "Sunday": [
+      "D:\\projects\\Jobs Search\\job-agent"
+    ],
+    "Monday": [
+      "D:\\projects\\Awrady"
+    ],
+    "Tuesday": [
+      "D:\\projects\\Career-Portfolio"
+    ],
+    "Wednesday": [
+      "D:\\projects\\Wesh-w-Dahr"
+    ],
+    "Thursday": [
+      "D:\\projects\\knowledge Graph"
+    ],
+    "Friday": [
+      "D:\\projects\\Jobs Search\\job-agent"
+    ]
+  },
+  "stages": [
+    "tester",
+    "developer",
+    "lead"
+  ],
+  "stage_prompts": {
+    "tester": "prompts/tester.md",
+    "developer": "prompts/developer.md",
+    "lead": "prompts/lead.md"
+  },
+  "poll_interval_seconds": 20,
+  "stage_timeout_minutes": 120,
+  "default_hourly_wait_minutes": 60,
+  "max_parallel_subagents": 2
+}

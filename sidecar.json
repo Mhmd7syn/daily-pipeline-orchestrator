@@ -1,0 +1,25 @@
+{
+  "builtin":  "schedule",
+  "restart_policy":  "always",
+  "args":  [
+    "CRON_TZ=Africa/Cairo 0 8-20 * * *",
+    "powershell.exe",
+    "-NoProfile",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-File",
+    "C:\\Users\\HP\\.gemini\\config\\sidecars\\daily-pipeline-orchestrator\\run_pipeline.ps1"
+  ],
+  "description":  "Checks every hour 08:00-20:00 (Africa/Cairo). Runs Tester then Developer then Lead at most once per day, catching up if the PC was off. Pauses until a reported quota reset time.",
+  "display_name":  "Daily Pipeline Orchestrator",
+  "agent_permissions":  {
+    "workspace_uris":  [
+      "file:///D:/projects/Jobs Search/job-agent",
+      "file:///D:/projects/knowledge Graph",
+      "file:///D:/projects/Awrady",
+      "file:///D:/projects/Career-Portfolio",
+      "file:///D:/projects/Wesh-w-Dahr",
+      "file:///D:/projects/zoqny"
+    ]
+  }
+}
