@@ -7,6 +7,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 $LogFile = Join-Path $PSScriptRoot "pipeline.log"
+$LogsDir = Join-Path $PSScriptRoot "logs"
 $StateFile = Join-Path $PSScriptRoot "daily_state.json"
 $StatusFile = Join-Path $PSScriptRoot "pipeline_status.json"
 $LockFile = Join-Path $PSScriptRoot "pipeline.lock"
@@ -38,13 +39,46 @@ function Get-RepoListText {
     return ($lines -join "`n")
 }
 
+function Get-ClaudeStageSummaryText {
+    param([string]$TodayStr, [hashtable]$State, [string[]]$ConfiguredStages, [object]$Config)
+
+    $summary = @()
+    $hasClaude = $false
+    foreach ($st in $ConfiguredStages) {
+        if ($st -eq "lead") { continue }
+        if ((Get-StageRunner -Config $Config -Stage $st) -eq "claude") {
+            $hasClaude = $true
+            $status = if ($State.stages.ContainsKey($st)) { $State.stages[$st].status } else { "pending" }
+            $logFiles = @(Get-ChildItem -Path $LogsDir -Filter "$TodayStr-$st-*.log" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime)
+
+            if ($logFiles.Count -gt 0) {
+                foreach ($f in $logFiles) {
+                    $raw = Get-Content -Path $f.FullName -Raw -Encoding UTF8
+                    $lines = @($raw -split "`r?`n")
+                    $header = ($lines | Select-Object -First 1).Trim()
+                    $body = ($lines | Select-Object -Skip 1 | Where-Object { $_ -notmatch '^\[claude-code:unrecognized_model\]' }) -join "`n"
+                    $body = $body.Trim()
+                    $tail = if ($body.Length -gt 600) { "..." + $body.Substring($body.Length - 600).Trim() } else { $body }
+                    $summary += "- **$st** ($($f.Name), status=$status): $header -- $tail"
+                }
+            } else {
+                $summary += "- **$st** (status=$status): no log file found."
+            }
+        }
+    }
+
+    if (-not $hasClaude) { return "None (no Claude-run stages configured)." }
+    return ($summary -join "`n")
+}
+
 function Get-StagePrompt {
     param(
         [string]$Stage,
         [string]$PromptPath,
         [string[]]$Repositories,
         [int]$MaxParallelSubagents = 2,
-        [string]$TesterAssignedStatus = ""
+        [string]$TesterAssignedStatus = "",
+        [string]$ClaudeStageSummary = ""
     )
 
     $resolvedPath = if ([System.IO.Path]::IsPathRooted($PromptPath)) {
@@ -71,7 +105,7 @@ function Get-StagePrompt {
         "Multi-repository coordinator mode: dispatch repository subagents in a sliding window of at most $maxConcurrent. Start that many, replace each only when one finishes, and do not perform repository operations yourself. After all $repoCount finish, return one concise Markdown report."
     }
 
-    $prompt = $prompt.Replace("{{REPO_COUNT}}", "$repoCount").Replace("{{REPOSITORIES}}", $repoList).Replace("{{MAX_PARALLEL_SUBAGENTS}}", "$maxConcurrent").Replace("{{EXECUTION_MODE}}", $executionMode).Replace("{{TESTER_ASSIGNED_STATUS}}", $TesterAssignedStatus)
+    $prompt = $prompt.Replace("{{REPO_COUNT}}", "$repoCount").Replace("{{REPOSITORIES}}", $repoList).Replace("{{MAX_PARALLEL_SUBAGENTS}}", "$maxConcurrent").Replace("{{EXECUTION_MODE}}", $executionMode).Replace("{{TESTER_ASSIGNED_STATUS}}", $TesterAssignedStatus).Replace("{{CLAUDE_STAGE_SUMMARY}}", $ClaudeStageSummary)
 
     return $prompt
 }
@@ -562,10 +596,12 @@ function Get-TesterAssignedStatusText {
 }
 
 function New-StageState {
+    param([string[]]$CompletedRepos = @())
     return @{
         status                 = "pending"
         conversation_id        = $null
         transcript_line_counts = @{}
+        completed_repos        = $CompletedRepos
     }
 }
 
@@ -601,6 +637,7 @@ function Get-DailyState {
                                 status                 = if ($s.status) { [string]$s.status } else { "pending" }
                                 conversation_id        = if ($s.conversation_id) { [string]$s.conversation_id } else { $null }
                                 transcript_line_counts = Convert-HashtableFromPsObject $s.transcript_line_counts
+                                completed_repos        = if ($s.completed_repos) { @($s.completed_repos) } else { @() }
                             }
                         }
                     }
@@ -655,12 +692,14 @@ function Set-StageState {
         [string]$Stage,
         [string]$Status,
         [string]$ConversationId = $null,
-        [hashtable]$TranscriptLineCounts = @{}
+        [hashtable]$TranscriptLineCounts = @{},
+        [string[]]$CompletedRepos = @()
     )
     $State.stages[$Stage] = @{
         status                 = $Status
         conversation_id        = $ConversationId
         transcript_line_counts = $TranscriptLineCounts
+        completed_repos        = $CompletedRepos
     }
 }
 
@@ -683,6 +722,134 @@ function Save-PipelineStatus {
     })
 }
 
+function Resolve-ClaudeExePath {
+    return (Get-Command claude -ErrorAction Stop).Source
+}
+
+function Get-StageRunner {
+    param(
+        [object]$Config,
+        [string]$Stage
+    )
+    $runners = $Config.stage_runners
+    if ($runners -and $runners.PSObject.Properties[$Stage]) {
+        return ($runners.$Stage).ToString().Trim().ToLowerInvariant()
+    }
+    return "gemini"
+}
+
+function Get-ClaudeToolsForStage {
+    param([string]$Stage)
+    if ($Stage -eq "tester") { return "Read,Grep,Glob,Bash,PowerShell" }
+    if ($Stage -eq "developer") { return "Read,Edit,Write,Grep,Glob,Bash,PowerShell" }
+    return "Read,Grep,Glob,Bash,PowerShell"
+}
+
+function Remove-StaleAgentWorktree {
+    param([string]$RepoPath)
+    $worktree = Join-Path $RepoPath ".agent-worktree"
+    if (Test-Path $worktree) {
+        Write-Log "WARN: Cleaning stale worktree $worktree at $RepoPath"
+        Push-Location $RepoPath
+        try {
+            & git worktree remove --force ".agent-worktree" 2>&1 | Out-Null
+            if (Test-Path $worktree) {
+                Remove-Item -Recurse -Force $worktree
+            }
+            & git worktree prune
+        } catch {
+            Write-Log "Failed to clean worktree: $($_.Exception.Message)" "ERROR"
+        } finally {
+            Pop-Location
+        }
+    }
+}
+
+function Invoke-ClaudeStage {
+    param(
+        [string]$Stage,
+        [string]$PromptPath,
+        [string[]]$Repositories,
+        [int]$StageTimeoutMinutes,
+        [int]$DefaultHourlyWaitMinutes,
+        [hashtable]$StageState,
+        [hashtable]$State,
+        [switch]$StartFresh,
+        [string]$ClaudeStageSummary = ""
+    )
+
+    $completedRepos = if ($StartFresh) { @() } else { @($StageState.completed_repos) }
+    $tools = Get-ClaudeToolsForStage -Stage $Stage
+
+    foreach ($repo in $Repositories) {
+        if ($repo -in $completedRepos) {
+            Write-Log "Skipping already completed repo: $repo"
+            continue
+        }
+
+        $testerStatus = if ($Stage -eq "tester") { Get-TesterAssignedStatusText -Repositories @($repo) } else { "" }
+        $prompt = Get-StagePrompt -Stage $Stage -PromptPath $PromptPath -Repositories @($repo) -MaxParallelSubagents 1 -TesterAssignedStatus $testerStatus -ClaudeStageSummary $ClaudeStageSummary
+
+        if (-not (Test-Path $LogsDir)) { New-Item -ItemType Directory -Path $LogsDir | Out-Null }
+        $safeName = (Split-Path $repo -Leaf) -replace '[^a-zA-Z0-9._-]', '_'
+        $logPath = Join-Path $LogsDir ("{0}-{1}-{2}.log" -f $State.date, $Stage, $safeName)
+
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = Resolve-ClaudeExePath
+        $psi.Arguments = (@("-p", "--output-format", "text", "--no-session-persistence", "--permission-mode", "dontAsk", "--strict-mcp-config", "--disable-slash-commands", "--no-chrome", "--tools", $tools, "--allowedTools", $tools) | ForEach-Object { Format-WinArg $_ }) -join " "
+        $psi.WorkingDirectory = $repo
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+        $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+
+        Write-Log "Running claude stage '$Stage' on '$repo' (log: $logPath)..."
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        $promptBytes = $utf8NoBom.GetBytes($prompt)
+        $proc.StandardInput.BaseStream.Write($promptBytes, 0, $promptBytes.Length)
+        $proc.StandardInput.BaseStream.Flush()
+        $proc.StandardInput.BaseStream.Close()
+
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+
+        $didExit = $proc.WaitForExit($StageTimeoutMinutes * 60 * 1000)
+        if (-not $didExit) {
+            & taskkill /T /F /PID $proc.Id 2>&1 | Out-Null
+            $timeoutLine = "--- Timestamp: $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')) | Stage: $Stage | Repo: $repo | TIMEOUT after $StageTimeoutMinutes min ---"
+            Add-Content -Path $logPath -Value $timeoutLine -Encoding UTF8
+            if ($Stage -eq "developer") { Remove-StaleAgentWorktree -RepoPath $repo }
+            return @{ Status = "FAILED"; ConversationId = $null; TranscriptLineCounts = @{}; CompletedRepos = $completedRepos; RetryAfter = $null; Error = "Stage '$Stage' timed out after $StageTimeoutMinutes minutes on '$repo'." }
+        }
+
+        $stdout = $stdoutTask.GetAwaiter().GetResult()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        $combined = "--- Timestamp: $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')) | Stage: $Stage | Repo: $repo | Exit: $($proc.ExitCode) ---`n$stdout`n$stderr"
+        Add-Content -Path $logPath -Value $combined -Encoding UTF8
+        Write-Log "Claude stage '$Stage' finished '$repo' (exit=$($proc.ExitCode))."
+
+        if ($Stage -eq "developer") { Remove-StaleAgentWorktree -RepoPath $repo }
+
+        if ($proc.ExitCode -ne 0) {
+            $quota = Get-QuotaStatus -Text "$stderr`n$stdout"
+            if ($quota.Hit) {
+                $retryAfter = Get-QuotaRetryAfter -Quota $quota -DefaultHourlyWaitMinutes $DefaultHourlyWaitMinutes
+                return @{ Status = "QUOTA_WAIT"; ConversationId = $null; TranscriptLineCounts = @{}; CompletedRepos = $completedRepos; RetryAfter = $retryAfter; Error = $quota.RawMatch }
+            }
+            return @{ Status = "FAILED"; ConversationId = $null; TranscriptLineCounts = @{}; CompletedRepos = $completedRepos; RetryAfter = $null; Error = ($combined.Substring([Math]::Max(0, $combined.Length - 1000))) }
+        }
+
+        $completedRepos += $repo
+        Set-StageState -State $State -Stage $Stage -Status "started" -CompletedRepos $completedRepos
+        Save-DailyState -State $State
+    }
+
+    return @{ Status = "COMPLETED"; ConversationId = $null; TranscriptLineCounts = @{}; CompletedRepos = $completedRepos; RetryAfter = $null; Error = $null }
+}
+
 function Invoke-Stage {
     param(
         [string]$Stage,
@@ -696,10 +863,11 @@ function Invoke-Stage {
         [string]$TesterAssignedStatus = "",
         [hashtable]$StageState = $null,
         [hashtable]$State = $null,
-        [switch]$StartFresh
+        [switch]$StartFresh,
+        [string]$ClaudeStageSummary = ""
     )
 
-    $prompt = Get-StagePrompt -Stage $Stage -PromptPath $PromptPath -Repositories $Repositories -MaxParallelSubagents $MaxParallelSubagents -TesterAssignedStatus $TesterAssignedStatus
+    $prompt = Get-StagePrompt -Stage $Stage -PromptPath $PromptPath -Repositories $Repositories -MaxParallelSubagents $MaxParallelSubagents -TesterAssignedStatus $TesterAssignedStatus -ClaudeStageSummary $ClaudeStageSummary
     $title = "Daily Pipeline - $($Stage.ToUpper())"
 
     $convId = $null
@@ -728,7 +896,7 @@ function Invoke-Stage {
         if ($isStillRunning) {
             Write-Log "Stage '$Stage' conversation $convId is still running; attaching to monitor."
             if ($State) {
-                Set-StageState -State $State -Stage $Stage -Status "started" -ConversationId $convId -TranscriptLineCounts $startLineCounts
+                Set-StageState -State $State -Stage $Stage -Status "started" -ConversationId $convId -TranscriptLineCounts $startLineCounts -CompletedRepos $StageState.completed_repos
                 Save-DailyState -State $State
             }
         } else {
@@ -748,13 +916,13 @@ function Invoke-Stage {
                     $retryAfter = Get-QuotaRetryAfter -Quota $qResume -DefaultHourlyWaitMinutes $DefaultHourlyWaitMinutes
                     $resetDetail = if ($retryAfter) { "Will retry after $retryAfter." } else { "No reset time was reported; waiting for a manual resume." }
                     Write-Log "$($qResume.Type.ToUpperInvariant()) quota hit resuming '$Stage' ($($qResume.RawMatch)). $resetDetail" "WARN"
-                    return @{ Status = "QUOTA_WAIT"; ConversationId = $convId; TranscriptLineCounts = $startLineCounts; RetryAfter = $retryAfter; Error = $qResume.RawMatch }
+                    return @{ Status = "QUOTA_WAIT"; ConversationId = $convId; TranscriptLineCounts = $startLineCounts; RetryAfter = $retryAfter; Error = $qResume.RawMatch; CompletedRepos = @($StageState.completed_repos) }
                 }
                 Write-Log "Failed to resume conversation $convId (exit=$($resumeRes.ExitCode)): $($resumeRes.Output). Starting fresh conversation." "WARN"
                 $convId = $null
                 $startLineCounts = @{}
             } elseif ($State) {
-                Set-StageState -State $State -Stage $Stage -Status "started" -ConversationId $convId -TranscriptLineCounts $startLineCounts
+                Set-StageState -State $State -Stage $Stage -Status "started" -ConversationId $convId -TranscriptLineCounts $startLineCounts -CompletedRepos $StageState.completed_repos
                 Save-DailyState -State $State
             }
         }
@@ -773,14 +941,14 @@ function Invoke-Stage {
                 $retryAfter = Get-QuotaRetryAfter -Quota $q -DefaultHourlyWaitMinutes $DefaultHourlyWaitMinutes
                 $resetDetail = if ($retryAfter) { "Will retry after $retryAfter." } else { "No reset time was reported; waiting for a manual resume." }
                 Write-Log "$($q.Type.ToUpperInvariant()) quota hit starting '$Stage' ($($q.RawMatch)). $resetDetail" "WARN"
-                return @{ Status = "QUOTA_WAIT"; ConversationId = $null; TranscriptLineCounts = @{}; RetryAfter = $retryAfter; Error = $q.RawMatch }
+                return @{ Status = "QUOTA_WAIT"; ConversationId = $null; TranscriptLineCounts = @{}; RetryAfter = $retryAfter; Error = $q.RawMatch; CompletedRepos = @() }
             }
             Write-Log "Failed to start stage '$Stage' (exit=$exitCode): $rawOut" "ERROR"
-            return @{ Status = "FAILED"; ConversationId = $null; TranscriptLineCounts = @{}; RetryAfter = $null; Error = $rawOut }
+            return @{ Status = "FAILED"; ConversationId = $null; TranscriptLineCounts = @{}; RetryAfter = $null; Error = $rawOut; CompletedRepos = @() }
         }
         Write-Log "Stage '$Stage' started conversation: $convId"
         if ($State) {
-            Set-StageState -State $State -Stage $Stage -Status "started" -ConversationId $convId -TranscriptLineCounts $startLineCounts
+            Set-StageState -State $State -Stage $Stage -Status "started" -ConversationId $convId -TranscriptLineCounts $startLineCounts -CompletedRepos @()
             Save-DailyState -State $State
         }
     }
@@ -864,17 +1032,17 @@ function Invoke-Stage {
         $retryAfter = Get-QuotaRetryAfter -Quota $quota -DefaultHourlyWaitMinutes $DefaultHourlyWaitMinutes
         $resetDetail = if ($retryAfter) { "Will resume after $retryAfter." } else { "No reset time was reported; waiting for a manual resume." }
         Write-Log "$($quota.Type.ToUpperInvariant()) quota hit during '$Stage' ($convId): $($quota.RawMatch). Saving progress. $resetDetail" "WARN"
-        return @{ Status = "QUOTA_WAIT"; ConversationId = $convId; TranscriptLineCounts = $latestLineCounts; RetryAfter = $retryAfter; Error = $quota.RawMatch }
+        return @{ Status = "QUOTA_WAIT"; ConversationId = $convId; TranscriptLineCounts = $latestLineCounts; RetryAfter = $retryAfter; Error = $quota.RawMatch; CompletedRepos = @($StageState.completed_repos) }
     }
 
     if ($terminalState -ne "RUN_STATE_IDLE") {
         $errMsg = if ($metaErrorText) { $metaErrorText } else { "Ended in non-idle state '$terminalState'" }
         Write-Log "Stage '$Stage' ($convId) ended in non-idle state '$terminalState'." "ERROR"
-        return @{ Status = "FAILED"; ConversationId = $convId; TranscriptLineCounts = $latestLineCounts; RetryAfter = $null; Error = $errMsg }
+        return @{ Status = "FAILED"; ConversationId = $convId; TranscriptLineCounts = $latestLineCounts; RetryAfter = $null; Error = $errMsg; CompletedRepos = @($StageState.completed_repos) }
     }
 
     Write-Log "Stage '$Stage' ($convId) completed successfully."
-    return @{ Status = "COMPLETED"; ConversationId = $convId; TranscriptLineCounts = $latestLineCounts; RetryAfter = $null; Error = $null }
+    return @{ Status = "COMPLETED"; ConversationId = $convId; TranscriptLineCounts = $latestLineCounts; RetryAfter = $null; Error = $null; CompletedRepos = @($StageState.completed_repos) }
 }
 
 function Test-PipelinePrerequisites {
@@ -884,7 +1052,6 @@ function Test-PipelinePrerequisites {
     )
 
     $errors = @()
-    if ([string]::IsNullOrWhiteSpace([string]$Config.model)) { $errors += "config.model is required." }
     if (-not $Config.repositories -or @($Config.repositories).Count -eq 0) { $errors += "config.repositories must contain at least one repository." }
     if (-not $Config.poll_interval_seconds -or [int]$Config.poll_interval_seconds -le 0) { $errors += "config.poll_interval_seconds must be positive." }
     if (-not $Config.stage_timeout_minutes -or [int]$Config.stage_timeout_minutes -le 0) { $errors += "config.stage_timeout_minutes must be positive." }
@@ -899,7 +1066,18 @@ function Test-PipelinePrerequisites {
         }
         $resolvedPromptPath = if ([System.IO.Path]::IsPathRooted($promptPath)) { $promptPath } else { Join-Path $PSScriptRoot $promptPath }
         if (-not (Test-Path $resolvedPromptPath -PathType Leaf)) { $errors += "Prompt file for stage '$stage' was not found: $resolvedPromptPath" }
+
+        # Check runners
+        $runner = Get-StageRunner -Config $Config -Stage $stage
+        if ($runner -eq "claude") {
+            try { Resolve-ClaudeExePath | Out-Null } catch { $errors += "Stage '$stage' uses 'claude' runner but claude CLI is not found." }
+        }
+        elseif ($runner -ne "gemini") { $errors += "Stage '$stage' has unknown runner '$runner'." }
     }
+
+    # Check model requirement
+    $usesGemini = @($ConfiguredStages | Where-Object { (Get-StageRunner -Config $Config -Stage $_) -eq "gemini" }).Count -gt 0
+    if ($usesGemini -and [string]::IsNullOrWhiteSpace([string]$Config.model)) { $errors += "config.model is required for Gemini-based stages." }
 
     try {
         $agentApi = Resolve-AgentApiTarget
@@ -1070,7 +1248,7 @@ try {
         Write-Log "Continuation run: reusing preflight from $($state.preflight.completed_at)."
     }
     $maxParallel = if ($config.max_parallel_subagents) { [int]$config.max_parallel_subagents } else { 2 }
-    Write-Log "=== Daily Pipeline Orchestrator started (model=$($config.model), repos=$($config.repositories.Count), max_parallel=$maxParallel, stages=$($stages -join ' -> ')) ==="
+    Write-Log "=== Daily Pipeline Orchestrator started (model=$($config.model), repos=$($config.repositories.Count), max_parallel=$maxParallel, stages=$($stages -join ' -> '), runners=$($config.stage_runners | ConvertTo-Json -Compress)) ==="
 
     foreach ($stage in $stages) {
         if (-not $state.stages.ContainsKey($stage)) {
@@ -1083,6 +1261,9 @@ try {
             continue
         }
 
+        $runner = Get-StageRunner -Config $config -Stage $stage
+        Write-Log "Starting stage '$stage' using runner '$runner'..."
+
         # Retry quota_wait stages on every scheduled run so manual account switches take effect on the next hourly tick.
         $promptPath = $config.stage_prompts.$stage
         if (-not $promptPath) {
@@ -1091,43 +1272,72 @@ try {
 
         $stageRepos = @($config.repositories)
         $testerAssignedStatus = ""
-        if ($stage -eq "tester") {
+        if ($stage -eq "tester" -and $runner -eq "gemini") {
             $testerAssignedStatus = Get-TesterAssignedStatusText -Repositories $stageRepos
         }
         elseif ($stage -eq "developer" -or $stage -eq "lead") {
-            $hasExistingConv = (-not $Force) -and (-not [string]::IsNullOrWhiteSpace($stageState.conversation_id))
+            $hasExistingConv = ($runner -eq "gemini") -and (-not $Force) -and (-not [string]::IsNullOrWhiteSpace($stageState.conversation_id))
+            $hasCompletedRepos = ($runner -eq "claude") -and (-not $Force) -and (@($stageState.completed_repos).Count -gt 0)
             $stageRepos = @(Get-ActiveReposForStage -Stage $stage -Repositories $config.repositories)
             if ($stageRepos.Count -eq 0) {
-                if (-not $hasExistingConv) {
+                if (-not $hasExistingConv -and -not $hasCompletedRepos) {
                     Write-Log "Skipping stage '$stage': no eligible open issues or PRs across any repository."
                     Set-StageState -State $state -Stage $stage -Status "skipped"
                     Save-DailyState -State $state
                     continue
                 }
-                Write-Log "Stage '$stage' has 0 active repos now, but has existing conversation $($stageState.conversation_id) (status=$($stageState.status)); checking/resuming."
-                $stageRepos = @($config.repositories)
+                if ($hasExistingConv) {
+                    Write-Log "Stage '$stage' has 0 active repos now, but has existing conversation $($stageState.conversation_id) (status=$($stageState.status)); checking/resuming."
+                    $stageRepos = @($config.repositories)
+                } else {
+                    Write-Log "Stage '$stage' has 0 remaining active repos after completing $(@($stageState.completed_repos).Count) repo(s); marking completed."
+                    Set-StageState -State $state -Stage $stage -Status "completed" -CompletedRepos @($stageState.completed_repos)
+                    Save-DailyState -State $state
+                    continue
+                }
             } else {
                 Write-Log "Stage '$stage' will run on $($stageRepos.Count)/$($config.repositories.Count) repository(ies)."
             }
         }
 
         Save-PipelineStatus -Date $todayStr -State "running" -Stage $stage
-        $result = Invoke-Stage `
-            -Stage $stage `
-            -PromptPath $promptPath `
-            -Model $config.model `
-            -Repositories $stageRepos `
-            -PollIntervalSeconds ([int]$config.poll_interval_seconds) `
-            -StageTimeoutMinutes ([int]$config.stage_timeout_minutes) `
-            -DefaultHourlyWaitMinutes ([int]$config.default_hourly_wait_minutes) `
-            -MaxParallelSubagents $maxParallel `
-            -TesterAssignedStatus $testerAssignedStatus `
-            -StageState $stageState `
-            -State $state `
-            -StartFresh:$Force
+
+        if ($runner -eq "gemini" -and $stage -eq "lead") {
+            $claudeSummary = Get-ClaudeStageSummaryText -TodayStr $todayStr -State $state -ConfiguredStages $configuredStages -Config $config
+        } else {
+            $claudeSummary = ""
+        }
+
+        $result = if ($runner -eq "claude") {
+            Invoke-ClaudeStage `
+                -Stage $stage `
+                -PromptPath $promptPath `
+                -Repositories $stageRepos `
+                -StageTimeoutMinutes ([int]$config.stage_timeout_minutes) `
+                -DefaultHourlyWaitMinutes ([int]$config.default_hourly_wait_minutes) `
+                -StageState $stageState `
+                -State $state `
+                -StartFresh:$Force `
+                -ClaudeStageSummary $claudeSummary
+        } else {
+            Invoke-Stage `
+                -Stage $stage `
+                -PromptPath $promptPath `
+                -Model $config.model `
+                -Repositories $stageRepos `
+                -PollIntervalSeconds ([int]$config.poll_interval_seconds) `
+                -StageTimeoutMinutes ([int]$config.stage_timeout_minutes) `
+                -DefaultHourlyWaitMinutes ([int]$config.default_hourly_wait_minutes) `
+                -MaxParallelSubagents $maxParallel `
+                -TesterAssignedStatus $testerAssignedStatus `
+                -StageState $stageState `
+                -State $state `
+                -StartFresh:$Force `
+                -ClaudeStageSummary $claudeSummary
+        }
 
         if ($result.Status -eq "QUOTA_WAIT") {
-            Set-StageState -State $state -Stage $stage -Status "quota_wait" -ConversationId $result.ConversationId -TranscriptLineCounts $result.TranscriptLineCounts
+            Set-StageState -State $state -Stage $stage -Status "quota_wait" -ConversationId $result.ConversationId -TranscriptLineCounts $result.TranscriptLineCounts -CompletedRepos $result.CompletedRepos
             $state.quota.retry_after = $result.RetryAfter
             Save-DailyState -State $state
             Save-PipelineStatus -Date $todayStr -State "quota_wait" -Stage $stage -RetryAfter $result.RetryAfter -Error $result.Error
@@ -1136,14 +1346,14 @@ try {
         }
 
         if ($result.Status -ne "COMPLETED") {
-            Set-StageState -State $state -Stage $stage -Status "failed" -ConversationId $result.ConversationId -TranscriptLineCounts $result.TranscriptLineCounts
+            Set-StageState -State $state -Stage $stage -Status "failed" -ConversationId $result.ConversationId -TranscriptLineCounts $result.TranscriptLineCounts -CompletedRepos $result.CompletedRepos
             Save-DailyState -State $state
             Save-PipelineStatus -Date $todayStr -State "failed" -Stage $stage -Error $result.Error
             Write-Log "Pipeline stopped at stage '$stage' with status '$($result.Status)'. Next hourly check will resume/retry." "ERROR"
             exit 1
         }
 
-        Set-StageState -State $state -Stage $stage -Status "completed" -ConversationId $result.ConversationId -TranscriptLineCounts $result.TranscriptLineCounts
+        Set-StageState -State $state -Stage $stage -Status "completed" -ConversationId $result.ConversationId -TranscriptLineCounts $result.TranscriptLineCounts -CompletedRepos $result.CompletedRepos
         $state.quota.retry_after = $null
         Save-DailyState -State $state
     }

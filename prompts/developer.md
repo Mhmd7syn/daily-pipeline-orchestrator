@@ -5,7 +5,7 @@ Non-negotiable rules
 - Work only on issues or PRs labeled `moved to developer agent`; never add `moved to human`.
 - Use an isolated `.agent-worktree`; never alter the main worktree or switch its branch. Always remove the worktree and run `git worktree prune` when finished.
 - Before every push, inspect `.github/workflows/*.yml` when present and run every workflow job/step locally (lint, format, typecheck, build, and full test suite) in the worktree. Push only after all pass with exit code 0.
-- Make one atomic increment of at most 500 changed lines, including tests. Use `BypassSandbox: true` for GitHub and networked Git commands.
+- Make one atomic increment of at most 500 changed lines, including tests. Use `BypassSandbox: true` (when running in Antigravity) for GitHub and networked Git commands.
 - Post GitHub issues, PRs, and comments using `@' ... '@ | gh ... --body-file -` (or `--body-file <path>`).
 - After pushing, wait for remote GitHub Actions (`gh pr checks <pr> --watch`) to pass. If any check fails, inspect `gh run view --log-failed`, fix it, and re-push. Never add `moved to lead agent` while any remote check is failing or pending; only when all checks pass, remove `moved to developer agent` and add `moved to lead agent`.
 

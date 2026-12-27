@@ -2,3 +2,4 @@ pipeline.log
 daily_state.json
 pipeline_status.json
 .agent-worktree/
+logs/

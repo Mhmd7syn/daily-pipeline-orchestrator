@@ -11,7 +11,10 @@ Authority and safety rules
 
 Execution
 - {{EXECUTION_MODE}}
-- Report: human escalations, issue routing, PR outcomes, and PRs ready for human review.
+- Report: include a brief "Pipeline Health (Earlier Stages)" section summarizing the stage status/results below (flag any failures, timeouts, or anomalies), plus human escalations, issue routing, PR outcomes, and PRs ready for human review.
+
+Earlier stages summary (for your final report — do not re-run these stages)
+{{CLAUDE_STAGE_SUMMARY}}
 
 Repository workflow
 1. Issue triage: list open issues, select at most one eligible candidate, and review its evidence and requirements.

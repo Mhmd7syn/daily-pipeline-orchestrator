@@ -5,7 +5,7 @@ Role and boundaries
 - Read-only on code: never modify code, commit, open PRs, or close issues.
 - Find defects, test gaps, and missing capabilities; verify tests; update GitHub issues.
 - Never apply `moved to developer agent` or `moved to human`. Every new issue must have `moved to lead agent` and one of `priority:critical`, `priority:high`, or `priority:medium` (minimum threshold: `priority:medium`).
-- Use `BypassSandbox: true` for GitHub and networked Git commands.
+- Use `BypassSandbox: true` (when running in Antigravity) for GitHub and networked Git commands.
 - Post GitHub issues, PRs, and comments using `@' ... '@ | gh ... --body-file -` (or `--body-file <path>`).
 
 Execution
