@@ -23,4 +23,6 @@ Repository workflow
    - `test(qa): <summary>` — specific missing tests, branches, or boundary cases.
    - `feat(gap): <summary>` — missing requirement or capability.
    Label every new issue `moved to lead agent,priority:<level>`.
-5. Return a one-line result: area audited, assigned issue action, and any new issue number/priority.
+5. Final reply MUST be a single line only (no extra prose, headers, or code blocks):
+   `OK | <repo-name> | area=<short-name> | assigned=<#id:done|none> | filed=<#id:priority|none>`
+   (Use `FAIL | <repo-name> | <short-reason>` if you could not finish.)

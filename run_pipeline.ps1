@@ -259,7 +259,7 @@ function Get-QuotaWaitSeconds {
         $minutes = if ($Matches[2]) { [int]$Matches[2] } else { 0 }
         return ($hours * 3600) + ($minutes * 60)
     }
-    if ($Text -match '(?i)(?:try again|retry|reset|available|wait)[^\n\r]{0,80}?(\d+)\s*m(?:in(?:utes?)?)?') {
+    if ($Text -match '(?i)(?:try again|retry|reset|available|wait|comes\s+back)[^\n\r]{0,80}?(\d+)\s*m(?:in(?:utes?)?)?') {
         return ([int]$Matches[1]) * 60
     }
     if ($Text -match '(?i)(?:retry_delay|seconds\s*:\s*)(\d+)') {
@@ -294,7 +294,7 @@ function Get-QuotaStatus {
         $type = "weekly"
         $rawMatch = $Matches[0]
     }
-    elseif ($Text -match '(?i)(quota\s*(?:exceeded|exhausted|limit|reached)|(?:exceeded|exhausted|hit).{0,25}quota|rate[\s_-]*limit(?:ed| exceeded)?|resource_exhausted|too many requests|http(?:\s+status)?\s*429|status(?:\s+code)?\s*[:=]?\s*429|model_capacity_exhausted|capacity\s+exhausted|try again in\s+\d+\s*[dhm]|quota.{0,40}reset|reset.{0,40}quota)') {
+    elseif ($Text -match '(?i)(quota\s*(?:exceeded|exhausted|limit|reached)|(?:exceeded|exhausted|hit).{0,25}quota|rate[\s_-]*limit(?:ed| exceeded)?|resource_exhausted|too many requests|http(?:\s+status)?\s*429|status(?:\s+code)?\s*[:=]?\s*429|request\s+rejected\s*\(\s*429\s*\)|provider\s+free\s+limits|model_capacity_exhausted|capacity\s+exhausted|try again in\s+\d+\s*[dhm]|quota.{0,40}reset|reset.{0,40}quota)') {
         $rawMatch = $Matches[0]
     }
 
@@ -699,7 +699,7 @@ function Set-StageState {
         status                 = $Status
         conversation_id        = $ConversationId
         transcript_line_counts = $TranscriptLineCounts
-        completed_repos        = $CompletedRepos
+        completed_repos        = @($CompletedRepos)
     }
 }
 
@@ -752,7 +752,13 @@ function Remove-StaleAgentWorktree {
         Write-Log "WARN: Cleaning stale worktree $worktree at $RepoPath"
         Push-Location $RepoPath
         try {
-            & git worktree remove --force ".agent-worktree" 2>&1 | Out-Null
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                & git worktree remove --force ".agent-worktree" 2>&1 | Out-Null
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
             if (Test-Path $worktree) {
                 Remove-Item -Recurse -Force $worktree
             }
@@ -778,7 +784,10 @@ function Invoke-ClaudeStage {
         [string]$ClaudeStageSummary = ""
     )
 
-    $completedRepos = if ($StartFresh) { @() } else { @($StageState.completed_repos) }
+    [string[]]$completedRepos = @()
+    if (-not $StartFresh -and $StageState -and $StageState.completed_repos) {
+        $completedRepos = @($StageState.completed_repos)
+    }
     $tools = Get-ClaudeToolsForStage -Stage $Stage
 
     foreach ($repo in $Repositories) {
@@ -794,10 +803,34 @@ function Invoke-ClaudeStage {
         $safeName = (Split-Path $repo -Leaf) -replace '[^a-zA-Z0-9._-]', '_'
         $logPath = Join-Path $LogsDir ("{0}-{1}-{2}.log" -f $State.date, $Stage, $safeName)
 
+        $claudeWorkDir = $repo
+        if ($Stage -eq "tester") {
+            Remove-StaleAgentWorktree -RepoPath $repo
+            $wtPath = Join-Path $repo ".agent-worktree"
+            Push-Location $repo
+            try {
+                $prevEap = $ErrorActionPreference
+                $ErrorActionPreference = "Continue"
+                try {
+                    $wtOut = & git worktree add --detach ".agent-worktree" HEAD 2>&1
+                } finally {
+                    $ErrorActionPreference = $prevEap
+                }
+                if ($LASTEXITCODE -eq 0 -and (Test-Path $wtPath -PathType Container)) {
+                    $claudeWorkDir = $wtPath
+                    Write-Log "Created isolated worktree for tester: $wtPath"
+                } else {
+                    Write-Log "Could not create tester worktree ($wtOut); running in repo root." "WARN"
+                }
+            } finally {
+                Pop-Location
+            }
+        }
+
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = Resolve-ClaudeExePath
-        $psi.Arguments = (@("-p", "--output-format", "text", "--no-session-persistence", "--permission-mode", "dontAsk", "--strict-mcp-config", "--disable-slash-commands", "--no-chrome", "--tools", $tools, "--allowedTools", $tools) | ForEach-Object { Format-WinArg $_ }) -join " "
-        $psi.WorkingDirectory = $repo
+        $psi.Arguments = (@("-p", "--model", "auto:claude", "--output-format", "text", "--no-session-persistence", "--permission-mode", "dontAsk", "--strict-mcp-config", "--disable-slash-commands", "--no-chrome", "--tools", $tools, "--allowedTools", $tools) | ForEach-Object { Format-WinArg $_ }) -join " "
+        $psi.WorkingDirectory = $claudeWorkDir
         $psi.UseShellExecute = $false
         $psi.RedirectStandardInput = $true
         $psi.RedirectStandardOutput = $true
@@ -821,7 +854,7 @@ function Invoke-ClaudeStage {
             & taskkill /T /F /PID $proc.Id 2>&1 | Out-Null
             $timeoutLine = "--- Timestamp: $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')) | Stage: $Stage | Repo: $repo | TIMEOUT after $StageTimeoutMinutes min ---"
             Add-Content -Path $logPath -Value $timeoutLine -Encoding UTF8
-            if ($Stage -eq "developer") { Remove-StaleAgentWorktree -RepoPath $repo }
+            if ($Stage -in @("tester", "developer")) { Remove-StaleAgentWorktree -RepoPath $repo }
             return @{ Status = "FAILED"; ConversationId = $null; TranscriptLineCounts = @{}; CompletedRepos = $completedRepos; RetryAfter = $null; Error = "Stage '$Stage' timed out after $StageTimeoutMinutes minutes on '$repo'." }
         }
 
@@ -831,7 +864,17 @@ function Invoke-ClaudeStage {
         Add-Content -Path $logPath -Value $combined -Encoding UTF8
         Write-Log "Claude stage '$Stage' finished '$repo' (exit=$($proc.ExitCode))."
 
-        if ($Stage -eq "developer") { Remove-StaleAgentWorktree -RepoPath $repo }
+        if ($Stage -in @("tester", "developer")) {
+            $wtPath = Join-Path $repo ".agent-worktree"
+            if ($Stage -eq "developer" -and (Test-Path $wtPath -PathType Container)) {
+                $statusOutput = & git -C $wtPath status --porcelain 2>&1
+                if ($statusOutput -and $statusOutput.Trim() -ne "") {
+                    Write-Log "ERROR: Uncommitted changes remain in $wtPath; not removing worktree" "ERROR"
+                    return @{ Status = "FAILED"; ConversationId = $null; TranscriptLineCounts = @{}; CompletedRepos = $completedRepos; RetryAfter = $null; Error = "Uncommitted changes remain in $wtPath; not removing worktree" }
+                }
+            }
+            Remove-StaleAgentWorktree -RepoPath $repo
+        }
 
         if ($proc.ExitCode -ne 0) {
             $quota = Get-QuotaStatus -Text "$stderr`n$stdout"
@@ -842,7 +885,7 @@ function Invoke-ClaudeStage {
             return @{ Status = "FAILED"; ConversationId = $null; TranscriptLineCounts = @{}; CompletedRepos = $completedRepos; RetryAfter = $null; Error = ($combined.Substring([Math]::Max(0, $combined.Length - 1000))) }
         }
 
-        $completedRepos += $repo
+        [string[]]$completedRepos = @($completedRepos) + @($repo)
         Set-StageState -State $State -Stage $Stage -Status "started" -CompletedRepos $completedRepos
         Save-DailyState -State $State
     }
