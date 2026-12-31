@@ -61,6 +61,7 @@
   },
   "poll_interval_seconds": 20,
   "stage_timeout_minutes": 120,
+  "per_repo_timeout_minutes": 120,
   "default_hourly_wait_minutes": 60,
   "max_parallel_subagents": 2
 }

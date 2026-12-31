@@ -55,11 +55,16 @@ function Get-ClaudeStageSummaryText {
                 foreach ($f in $logFiles) {
                     $raw = Get-Content -Path $f.FullName -Raw -Encoding UTF8
                     $lines = @($raw -split "`r?`n")
-                    $header = ($lines | Select-Object -First 1).Trim()
-                    $body = ($lines | Select-Object -Skip 1 | Where-Object { $_ -notmatch '^\[claude-code:unrecognized_model\]' }) -join "`n"
+                    $headerIndices = @(for ($i = 0; $i -lt $lines.Count; $i++) {
+                        if ($lines[$i] -match '^--- Timestamp:') { $i }
+                    })
+                    $lastIdx = if ($headerIndices.Count -gt 0) { $headerIndices[-1] } else { 0 }
+                    $header = $lines[$lastIdx].Trim()
+                    $body = ($lines | Select-Object -Skip ($lastIdx + 1) | Where-Object { $_ -notmatch '^\[claude-code:unrecognized_model\]' }) -join "`n"
                     $body = $body.Trim()
                     $tail = if ($body.Length -gt 600) { "..." + $body.Substring($body.Length - 600).Trim() } else { $body }
-                    $summary += "- **$st** ($($f.Name), status=$status): $header -- $tail"
+                    $attempts = if ($headerIndices.Count -gt 1) { ", attempts=$($headerIndices.Count)" } else { "" }
+                    $summary += "- **$st** ($($f.Name), status=$status$attempts): $header -- $tail"
                 }
             } else {
                 $summary += "- **$st** (status=$status): no log file found."
@@ -745,29 +750,397 @@ function Get-ClaudeToolsForStage {
     return "Read,Grep,Glob,Bash,PowerShell"
 }
 
-function Remove-StaleAgentWorktree {
+function Get-AgentWorktreeIssues {
     param([string]$RepoPath)
-    $worktree = Join-Path $RepoPath ".agent-worktree"
-    if (Test-Path $worktree) {
-        Write-Log "WARN: Cleaning stale worktree $worktree at $RepoPath"
-        Push-Location $RepoPath
-        try {
+    $wtPath = Join-Path $RepoPath ".agent-worktree"
+    if (-not (Test-Path $wtPath -PathType Container)) {
+        return $null
+    }
+
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $statusOutput = & git -C $wtPath status --porcelain 2>&1
+        $statusExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    $statusText = (($statusOutput | ForEach-Object { $_.ToString() }) -join "`n").Trim()
+
+    if ($statusExitCode -eq 0) {
+        if ($statusText -ne "") {
+            return @{
+                Path     = $wtPath
+                HasDirty = $true
+                Summary  = "Uncommitted changes in ${wtPath}:`n$statusText"
+            }
+        }
+        return $null
+    }
+
+    # Not itself a git worktree (e.g. parent container holding nested sub-worktrees)
+    $children = @(Get-ChildItem -Path $wtPath -Force -ErrorAction SilentlyContinue)
+    if ($children.Count -eq 0) {
+        return $null
+    }
+
+    $details = New-Object System.Collections.Generic.List[string]
+    $hasDirty = $false
+    foreach ($child in $children) {
+        if ($child.PSIsContainer) {
             $prevEap = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
             try {
-                & git worktree remove --force ".agent-worktree" 2>&1 | Out-Null
+                $childOut = & git -C $child.FullName status --porcelain 2>&1
+                $childExit = $LASTEXITCODE
             } finally {
                 $ErrorActionPreference = $prevEap
             }
-            if (Test-Path $worktree) {
-                Remove-Item -Recurse -Force $worktree
+            $childText = (($childOut | ForEach-Object { $_.ToString() }) -join "`n").Trim()
+            if ($childExit -eq 0) {
+                if ($childText -ne "") {
+                    $hasDirty = $true
+                    $details.Add("DIRTY nested worktree '$($child.FullName)':`n$childText")
+                } else {
+                    $details.Add("Leftover clean nested worktree '$($child.FullName)'")
+                }
+            } else {
+                $hasDirty = $true
+                $details.Add("Unrecognized directory '$($child.FullName)' (git status exit=$childExit): $childText")
             }
-            & git worktree prune
-        } catch {
-            Write-Log "Failed to clean worktree: $($_.Exception.Message)" "ERROR"
-        } finally {
-            Pop-Location
+        } else {
+            $hasDirty = $true
+            $details.Add("Leftover file '$($child.FullName)'")
         }
+    }
+
+    return @{
+        Path     = $wtPath
+        HasDirty = $hasDirty
+        Summary  = "Leftover items inside ${wtPath}:`n$($details -join "`n")"
+    }
+}
+
+function New-RemediationPrompt {
+    param(
+        [string]$Stage,
+        [string]$TargetDescription,
+        [string]$IssueSummary
+    )
+    return @"
+The '$Stage' stage just finished for $TargetDescription, but the orchestrator caught the following post-run error(s):
+
+$IssueSummary
+
+Resolve these error(s) cleanly right now (headless, no confirmation needed):
+1. Inspect the repository state, recent logs, and any error details above.
+2. If the error involves a non-zero exit, non-idle state, or incomplete stage work, fix the underlying issue and finish the remaining step(s) required for the '$Stage' stage (tests, commit, push, PR checks/handoff as applicable).
+3. If there is any dirty or leftover worktree/nested directory under '.agent-worktree', inspect its branch and changes ('git -C <path> status', 'git -C <path> diff', 'git -C <path> log -n 3 --oneline'):
+   - Commit and push any valid unfinished/unpushed task work after running relevant tests.
+   - Discard only temporary/generated/debug junk or already merged/superseded work.
+   - Remove every leftover worktree (including nested subdirectories like '.agent-worktree/issue-*') and run 'git worktree prune' so '.agent-worktree' is completely gone.
+4. Reply in one line: RESOLVED | <short-summary> (or BLOCKED | <reason>).
+"@
+}
+
+function Invoke-PostRunCheckAndRemediate {
+    param(
+        [string]$Stage,
+        [string]$TargetDescription,
+        [string[]]$CheckWorktreeRepos,
+        [string[]]$CleanupWorktreeRepos,
+        [string]$QuotaCheckText,
+        [string[]]$PostRunErrors,
+        [int]$DefaultHourlyWaitMinutes,
+        [scriptblock]$Remediate
+    )
+
+    # a) Check quota FIRST
+    $quota = Get-QuotaStatus -Text $QuotaCheckText
+    if ($quota.Hit) {
+        $retryAfter = Get-QuotaRetryAfter -Quota $quota -DefaultHourlyWaitMinutes $DefaultHourlyWaitMinutes
+        return @{
+            Status = 'QUOTA_WAIT'
+            RetryAfter = $retryAfter
+            Error = $quota.RawMatch
+            Remediated = $false
+            RemediationResult = $null
+        }
+    }
+
+    # b) Collect issues
+    $issues = New-Object System.Collections.Generic.List[string]
+    if ($PostRunErrors) { $issues.AddRange($PostRunErrors) }
+    foreach ($r in $CheckWorktreeRepos) {
+        $wtIssues = Get-AgentWorktreeIssues -RepoPath $r
+        if ($wtIssues) { $issues.Add($wtIssues.Summary) }
+    }
+
+    # c) If any issues exist, run ONE remediation pass
+    if ($issues.Count -gt 0) {
+        $issueSummary = $issues -join "`n`n"
+        $prompt = New-RemediationPrompt -Stage $Stage -TargetDescription $TargetDescription -IssueSummary $issueSummary
+        Write-Log "WARN: Post-run error(s) detected after '$Stage' finished. Sending follow-up remediation pass." "WARN"
+        $remediation = & $Remediate $prompt
+
+        # Re-check quota on remediation output
+        $remQuota = Get-QuotaStatus -Text ([string]$remediation.Output)
+        if ($remQuota.Hit) {
+            $retryAfter = Get-QuotaRetryAfter -Quota $remQuota -DefaultHourlyWaitMinutes $DefaultHourlyWaitMinutes
+            return @{
+                Status = 'QUOTA_WAIT'
+                RetryAfter = $retryAfter
+                Error = $remQuota.RawMatch
+                Remediated = $true
+                RemediationResult = $remediation
+            }
+        }
+
+        if (-not $remediation.Success) {
+            $errDetail = if ($remediation.TimedOut) {
+                "Error remediation timed out on '$TargetDescription' following: $issueSummary"
+            } elseif (-not [string]::IsNullOrWhiteSpace([string]$remediation.Error)) {
+                "Follow-up remediation failed for '$Stage' on '$TargetDescription': $($remediation.Error)"
+            } else {
+                $rawDetail = if ($remediation.Combined) { [string]$remediation.Combined } else { [string]$remediation.Output }
+                $tail = if ($rawDetail.Length -gt 1000) { $rawDetail.Substring($rawDetail.Length - 1000) } else { $rawDetail }
+                "Follow-up remediation failed for '$Stage' on '$TargetDescription': $tail"
+            }
+            Write-Log "ERROR: $errDetail; leaving worktree untouched if present." "ERROR"
+            return @{
+                Status = 'FAILED'
+                RetryAfter = $null
+                Error = $errDetail
+                Remediated = $true
+                RemediationResult = $remediation
+            }
+        }
+
+        # Re-check worktree state after successful remediation
+        $remainingIssues = New-Object System.Collections.Generic.List[string]
+        foreach ($r in $CheckWorktreeRepos) {
+            $wtIssues = Get-AgentWorktreeIssues -RepoPath $r
+            if ($wtIssues) { $remainingIssues.Add($wtIssues.Summary) }
+        }
+        if ($remainingIssues.Count -gt 0) {
+            $errDetail = "Uncommitted changes or leftover worktree remain after remediation: $($remainingIssues -join '; ')"
+            Write-Log "ERROR: $errDetail; not removing worktree." "ERROR"
+            return @{
+                Status = 'FAILED'
+                RetryAfter = $null
+                Error = $errDetail
+                Remediated = $true
+                RemediationResult = $remediation
+            }
+        }
+
+        Write-Log "Error remediation resolved post-run error(s) for '$Stage'."
+    }
+
+    # d) Clean worktrees and return COMPLETED
+    foreach ($r in $CleanupWorktreeRepos) {
+        Remove-StaleAgentWorktree -RepoPath $r
+    }
+    return @{
+        Status = 'COMPLETED'
+        RetryAfter = $null
+        Error = $null
+        Remediated = ($issues.Count -gt 0)
+        RemediationResult = if ($issues.Count -gt 0) { $remediation } else { $null }
+    }
+}
+
+function Wait-ConversationCompletion {
+    param(
+        [string]$ConversationId,
+        [string]$Stage,
+        [int]$PollIntervalSeconds,
+        [int]$TimeoutMinutes
+    )
+
+    $metaFailures = 0
+    $maxMetaFailures = 5
+    $terminalState = $null
+    $metaErrorText = ""
+    $idleConfirmations = 0
+    $deadline = [DateTimeOffset]::Now.AddMinutes($TimeoutMinutes)
+
+    while ($true) {
+        if ([DateTimeOffset]::Now -ge $deadline) {
+            $metaErrorText = "Stage exceeded its $TimeoutMinutes-minute timeout."
+            $terminalState = "TIMEOUT"
+            break
+        }
+        Start-Sleep -Seconds $PollIntervalSeconds
+        $metaInfo = Get-ConversationStatus -ConversationId $ConversationId
+
+        if ($metaInfo.Error) {
+            $qMeta = Get-QuotaStatus -Text $metaInfo.Error
+            if ($qMeta.Hit) {
+                $metaErrorText = $metaInfo.Error
+                $terminalState = "QUOTA"
+                break
+            }
+        }
+
+        if ($metaInfo.Error -or [string]::IsNullOrWhiteSpace($metaInfo.RunState)) {
+            $metaFailures++
+            $errDetail = if ($metaInfo.Error) { $metaInfo.Error } else { "missing runState" }
+            Write-Log "Status check failed for '$Stage' ($ConversationId) ($metaFailures/$maxMetaFailures): $errDetail" "WARN"
+            if ($metaFailures -ge $maxMetaFailures) {
+                $metaErrorText = $errDetail
+                $terminalState = "META_ERROR"
+                break
+            }
+            continue
+        }
+
+        $metaFailures = 0
+        if ($metaInfo.RunState -eq "RUN_STATE_RUNNING" -or $metaInfo.RunState -eq "RUN_STATE_CANCELLING") {
+            $idleConfirmations = 0
+            continue
+        }
+
+        if ($metaInfo.RunState -eq "RUN_STATE_IDLE") {
+            $childStatus = Get-ChildConversationsStatus -ConversationId $ConversationId
+            if ($childStatus.Error) {
+                $metaFailures++
+                Write-Log "Child status check failed for '$Stage' ($ConversationId) ($metaFailures/$maxMetaFailures): $($childStatus.Error)" "WARN"
+                if ($metaFailures -ge $maxMetaFailures) {
+                    $metaErrorText = $childStatus.Error
+                    $terminalState = "META_ERROR"
+                    break
+                }
+                continue
+            }
+            if ($childStatus.RunningCount -gt 0) {
+                $idleConfirmations = 0
+                continue
+            }
+            $idleConfirmations++
+            if ($idleConfirmations -lt 2) {
+                Start-Sleep -Seconds 5
+                continue
+            }
+        }
+
+        $terminalState = $metaInfo.RunState
+        break
+    }
+
+    return @{
+        TerminalState = $terminalState
+        ErrorText = $metaErrorText
+    }
+}
+
+function Invoke-ClaudeErrorRemediation {
+    param(
+        [string]$RepoPath,
+        [string]$ClaudeExe,
+        [string]$Tools,
+        [string]$LogPath,
+        [string]$Stage,
+        [string]$IssueSummary = "",
+        [int]$TimeoutMinutes = 15,
+        [string]$TargetDescription = "",
+        [string]$Prompt = ""
+    )
+
+    if ([string]::IsNullOrWhiteSpace($TargetDescription)) {
+        $TargetDescription = "repository '$RepoPath'"
+    }
+
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $remediationPrompt = if (-not [string]::IsNullOrWhiteSpace($Prompt)) {
+        $Prompt
+    } else {
+        New-RemediationPrompt -Stage $Stage -TargetDescription $TargetDescription -IssueSummary $IssueSummary
+    }
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $ClaudeExe
+    $psi.Arguments = (@("-p", "--model", "auto:claude", "--output-format", "text", "--no-session-persistence", "--permission-mode", "dontAsk", "--strict-mcp-config", "--disable-slash-commands", "--no-chrome", "--tools", $Tools, "--allowedTools", $Tools) | ForEach-Object { Format-WinArg $_ }) -join " "
+    $psi.WorkingDirectory = $RepoPath
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+
+    Write-Log "Running error remediation follow-up for '$Stage' on '$RepoPath' (timeout=${TimeoutMinutes}m)..."
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $promptBytes = $utf8NoBom.GetBytes($remediationPrompt)
+    $proc.StandardInput.BaseStream.Write($promptBytes, 0, $promptBytes.Length)
+    $proc.StandardInput.BaseStream.Flush()
+    $proc.StandardInput.BaseStream.Close()
+
+    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+    $stderrTask = $proc.StandardError.ReadToEndAsync()
+    $startedAt = [DateTimeOffset]::Now
+
+    while (-not $proc.HasExited) {
+        if (([DateTimeOffset]::Now - $startedAt).TotalMinutes -ge $TimeoutMinutes) {
+            & taskkill /T /F /PID $proc.Id 2>&1 | Out-Null
+            $timeoutLine = "--- Timestamp: $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')) | Stage: $Stage (error-remediation) | Repo: $RepoPath | TIMEOUT after $TimeoutMinutes min ---"
+            Add-Content -Path $LogPath -Value $timeoutLine -Encoding UTF8
+            Write-Log "Error remediation timed out on '$RepoPath' after $TimeoutMinutes min." "ERROR"
+            return @{ Success = $false; TimedOut = $true; ExitCode = -1; Output = $timeoutLine }
+        }
+        Start-Sleep -Seconds 2
+    }
+
+    $stdout = $stdoutTask.GetAwaiter().GetResult()
+    $stderr = $stderrTask.GetAwaiter().GetResult()
+    $combined = "--- Timestamp: $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')) | Stage: $Stage (error-remediation) | Repo: $RepoPath | Exit: $($proc.ExitCode) ---`n$stdout`n$stderr"
+    Add-Content -Path $LogPath -Value $combined -Encoding UTF8
+    Write-Log "Error remediation finished '$RepoPath' (exit=$($proc.ExitCode))."
+    $err = $null
+    if ($proc.ExitCode -ne 0) {
+        $err = $combined.Substring([Math]::Max(0, $combined.Length - 1000))
+    }
+    return @{ Success = ($proc.ExitCode -eq 0); TimedOut = $false; ExitCode = $proc.ExitCode; Output = "$stderr`n$stdout"; Combined = $combined; Error = $err }
+}
+
+function Remove-StaleAgentWorktree {
+    param([string]$RepoPath)
+    $worktree = Join-Path $RepoPath ".agent-worktree"
+    if (-not (Test-Path $worktree)) {
+        return
+    }
+    Write-Log "WARN: Cleaning stale worktree $worktree at $RepoPath"
+    Push-Location $RepoPath
+    try {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $wtOut = & git worktree remove --force ".agent-worktree" 2>&1
+            $exitCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($exitCode -ne 0) {
+            $wtOutStr = ($wtOut | Out-String).Trim()
+            if ($wtOutStr -match '(?i)fatal:') {
+                Write-Log "git worktree remove failed (fatal): $wtOutStr" "WARN"
+            } else {
+                Write-Log "git worktree remove failed (exit=$exitCode): $wtOutStr" "WARN"
+            }
+        }
+        if (Test-Path $worktree) {
+            try {
+                Remove-Item -Recurse -Force $worktree -ErrorAction Stop
+                Write-Log "Removed stale worktree directory via Remove-Item"
+            } catch {
+                Write-Log "Failed to remove worktree directory: $($_.Exception.Message)" "ERROR"
+            }
+        }
+        & git worktree prune 2>&1 | Out-Null
+    } catch {
+        Write-Log "Failed to clean worktree: $($_.Exception.Message)" "ERROR"
+    } finally {
+        Pop-Location
     }
 }
 
@@ -777,6 +1150,8 @@ function Invoke-ClaudeStage {
         [string]$PromptPath,
         [string[]]$Repositories,
         [int]$StageTimeoutMinutes,
+        [int]$RepoTimeoutMinutes = 0,
+        [int]$MaxParallel = 1,
         [int]$DefaultHourlyWaitMinutes,
         [hashtable]$StageState,
         [hashtable]$State,
@@ -789,105 +1164,189 @@ function Invoke-ClaudeStage {
         $completedRepos = @($StageState.completed_repos)
     }
     $tools = Get-ClaudeToolsForStage -Stage $Stage
+    $effectiveTimeout = if ($RepoTimeoutMinutes -gt 0) { $RepoTimeoutMinutes } else { $StageTimeoutMinutes }
+    $concurrency = [Math]::Max(1, [Math]::Min($MaxParallel, $Repositories.Count))
+    $claudeExe = Resolve-ClaudeExePath
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
+    $pending = New-Object System.Collections.Generic.Queue[string]
     foreach ($repo in $Repositories) {
         if ($repo -in $completedRepos) {
             Write-Log "Skipping already completed repo: $repo"
             continue
         }
+        $pending.Enqueue($repo)
+    }
 
-        $testerStatus = if ($Stage -eq "tester") { Get-TesterAssignedStatusText -Repositories @($repo) } else { "" }
-        $prompt = Get-StagePrompt -Stage $Stage -PromptPath $PromptPath -Repositories @($repo) -MaxParallelSubagents 1 -TesterAssignedStatus $testerStatus -ClaudeStageSummary $ClaudeStageSummary
+    if ($pending.Count -eq 0) {
+        return @{ Status = "COMPLETED"; ConversationId = $null; TranscriptLineCounts = @{}; CompletedRepos = $completedRepos; RetryAfter = $null; Error = $null }
+    }
 
-        if (-not (Test-Path $LogsDir)) { New-Item -ItemType Directory -Path $LogsDir | Out-Null }
-        $safeName = (Split-Path $repo -Leaf) -replace '[^a-zA-Z0-9._-]', '_'
-        $logPath = Join-Path $LogsDir ("{0}-{1}-{2}.log" -f $State.date, $Stage, $safeName)
+    Write-Log "Running claude stage '$Stage' on $($pending.Count) repo(s) (max_parallel=$concurrency, per_repo_timeout=${effectiveTimeout}m)."
+    if (-not (Test-Path $LogsDir)) { New-Item -ItemType Directory -Path $LogsDir | Out-Null }
 
-        $claudeWorkDir = $repo
-        if ($Stage -eq "tester") {
-            Remove-StaleAgentWorktree -RepoPath $repo
-            $wtPath = Join-Path $repo ".agent-worktree"
-            Push-Location $repo
-            try {
-                $prevEap = $ErrorActionPreference
-                $ErrorActionPreference = "Continue"
+    $active = New-Object System.Collections.Generic.List[hashtable]
+    $stopLaunching = $false
+    $firstFailure = $null
+
+    while (($pending.Count -gt 0 -and -not $stopLaunching) -or $active.Count -gt 0) {
+        while (-not $stopLaunching -and $active.Count -lt $concurrency -and $pending.Count -gt 0) {
+            $repo = $pending.Dequeue()
+            $testerStatus = if ($Stage -eq "tester") { Get-TesterAssignedStatusText -Repositories @($repo) } else { "" }
+            $prompt = Get-StagePrompt -Stage $Stage -PromptPath $PromptPath -Repositories @($repo) -MaxParallelSubagents 1 -TesterAssignedStatus $testerStatus -ClaudeStageSummary $ClaudeStageSummary
+
+            $safeName = (Split-Path $repo -Leaf) -replace '[^a-zA-Z0-9._-]', '_'
+            $logPath = Join-Path $LogsDir ("{0}-{1}-{2}.log" -f $State.date, $Stage, $safeName)
+
+            $claudeWorkDir = $repo
+            if ($Stage -eq "tester") {
+                Remove-StaleAgentWorktree -RepoPath $repo
+                $wtPath = Join-Path $repo ".agent-worktree"
+                Push-Location $repo
                 try {
-                    $wtOut = & git worktree add --detach ".agent-worktree" HEAD 2>&1
+                    $prevEap = $ErrorActionPreference
+                    $ErrorActionPreference = "Continue"
+                    try {
+                        $wtOut = & git worktree add --detach ".agent-worktree" HEAD 2>&1
+                        $exitCode = $LASTEXITCODE
+                    } finally {
+                        $ErrorActionPreference = $prevEap
+                    }
+                    if ($exitCode -eq 0 -and (Test-Path $wtPath -PathType Container)) {
+                        $claudeWorkDir = $wtPath
+                        Write-Log "Created isolated worktree for tester: $wtPath"
+                    } else {
+                        $wtOutStr = ($wtOut | Out-String).Trim()
+                        if ($wtOutStr -match '(?i)fatal:') {
+                            Write-Log "git worktree add failed (fatal): $wtOutStr; running in repo root." "WARN"
+                        } else {
+                            Write-Log "Could not create tester worktree (exit=$exitCode): $wtOutStr; running in repo root." "WARN"
+                        }
+                    }
                 } finally {
-                    $ErrorActionPreference = $prevEap
-                }
-                if ($LASTEXITCODE -eq 0 -and (Test-Path $wtPath -PathType Container)) {
-                    $claudeWorkDir = $wtPath
-                    Write-Log "Created isolated worktree for tester: $wtPath"
-                } else {
-                    Write-Log "Could not create tester worktree ($wtOut); running in repo root." "WARN"
-                }
-            } finally {
-                Pop-Location
-            }
-        }
-
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = Resolve-ClaudeExePath
-        $psi.Arguments = (@("-p", "--model", "auto:claude", "--output-format", "text", "--no-session-persistence", "--permission-mode", "dontAsk", "--strict-mcp-config", "--disable-slash-commands", "--no-chrome", "--tools", $tools, "--allowedTools", $tools) | ForEach-Object { Format-WinArg $_ }) -join " "
-        $psi.WorkingDirectory = $claudeWorkDir
-        $psi.UseShellExecute = $false
-        $psi.RedirectStandardInput = $true
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-        $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
-
-        Write-Log "Running claude stage '$Stage' on '$repo' (log: $logPath)..."
-        $proc = [System.Diagnostics.Process]::Start($psi)
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        $promptBytes = $utf8NoBom.GetBytes($prompt)
-        $proc.StandardInput.BaseStream.Write($promptBytes, 0, $promptBytes.Length)
-        $proc.StandardInput.BaseStream.Flush()
-        $proc.StandardInput.BaseStream.Close()
-
-        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
-        $stderrTask = $proc.StandardError.ReadToEndAsync()
-
-        $didExit = $proc.WaitForExit($StageTimeoutMinutes * 60 * 1000)
-        if (-not $didExit) {
-            & taskkill /T /F /PID $proc.Id 2>&1 | Out-Null
-            $timeoutLine = "--- Timestamp: $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')) | Stage: $Stage | Repo: $repo | TIMEOUT after $StageTimeoutMinutes min ---"
-            Add-Content -Path $logPath -Value $timeoutLine -Encoding UTF8
-            if ($Stage -in @("tester", "developer")) { Remove-StaleAgentWorktree -RepoPath $repo }
-            return @{ Status = "FAILED"; ConversationId = $null; TranscriptLineCounts = @{}; CompletedRepos = $completedRepos; RetryAfter = $null; Error = "Stage '$Stage' timed out after $StageTimeoutMinutes minutes on '$repo'." }
-        }
-
-        $stdout = $stdoutTask.GetAwaiter().GetResult()
-        $stderr = $stderrTask.GetAwaiter().GetResult()
-        $combined = "--- Timestamp: $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')) | Stage: $Stage | Repo: $repo | Exit: $($proc.ExitCode) ---`n$stdout`n$stderr"
-        Add-Content -Path $logPath -Value $combined -Encoding UTF8
-        Write-Log "Claude stage '$Stage' finished '$repo' (exit=$($proc.ExitCode))."
-
-        if ($Stage -in @("tester", "developer")) {
-            $wtPath = Join-Path $repo ".agent-worktree"
-            if ($Stage -eq "developer" -and (Test-Path $wtPath -PathType Container)) {
-                $statusOutput = & git -C $wtPath status --porcelain 2>&1
-                if ($statusOutput -and $statusOutput.Trim() -ne "") {
-                    Write-Log "ERROR: Uncommitted changes remain in $wtPath; not removing worktree" "ERROR"
-                    return @{ Status = "FAILED"; ConversationId = $null; TranscriptLineCounts = @{}; CompletedRepos = $completedRepos; RetryAfter = $null; Error = "Uncommitted changes remain in $wtPath; not removing worktree" }
+                    Pop-Location
                 }
             }
-            Remove-StaleAgentWorktree -RepoPath $repo
+
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $claudeExe
+            $psi.Arguments = (@("-p", "--model", "auto:claude", "--output-format", "text", "--no-session-persistence", "--permission-mode", "dontAsk", "--strict-mcp-config", "--disable-slash-commands", "--no-chrome", "--tools", $tools, "--allowedTools", $tools) | ForEach-Object { Format-WinArg $_ }) -join " "
+            $psi.WorkingDirectory = $claudeWorkDir
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardInput = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+            $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+
+            Write-Log "Running claude stage '$Stage' on '$repo' (log: $logPath)..."
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $promptBytes = $utf8NoBom.GetBytes($prompt)
+            $proc.StandardInput.BaseStream.Write($promptBytes, 0, $promptBytes.Length)
+            $proc.StandardInput.BaseStream.Flush()
+            $proc.StandardInput.BaseStream.Close()
+
+            $active.Add(@{
+                Repo       = $repo
+                Proc       = $proc
+                StdoutTask = $proc.StandardOutput.ReadToEndAsync()
+                StderrTask = $proc.StandardError.ReadToEndAsync()
+                LogPath    = $logPath
+                StartedAt  = [DateTimeOffset]::Now
+            })
         }
 
-        if ($proc.ExitCode -ne 0) {
-            $quota = Get-QuotaStatus -Text "$stderr`n$stdout"
-            if ($quota.Hit) {
-                $retryAfter = Get-QuotaRetryAfter -Quota $quota -DefaultHourlyWaitMinutes $DefaultHourlyWaitMinutes
-                return @{ Status = "QUOTA_WAIT"; ConversationId = $null; TranscriptLineCounts = @{}; CompletedRepos = $completedRepos; RetryAfter = $retryAfter; Error = $quota.RawMatch }
+        if ($active.Count -eq 0) { break }
+        Start-Sleep -Seconds 2
+
+        for ($i = $active.Count - 1; $i -ge 0; $i--) {
+            $job = $active[$i]
+            $elapsedMinutes = ([DateTimeOffset]::Now - $job.StartedAt).TotalMinutes
+            $timedOut = (-not $job.Proc.HasExited) -and ($elapsedMinutes -ge $effectiveTimeout)
+
+            if (-not $job.Proc.HasExited -and -not $timedOut) {
+                continue
             }
-            return @{ Status = "FAILED"; ConversationId = $null; TranscriptLineCounts = @{}; CompletedRepos = $completedRepos; RetryAfter = $null; Error = ($combined.Substring([Math]::Max(0, $combined.Length - 1000))) }
-        }
 
-        [string[]]$completedRepos = @($completedRepos) + @($repo)
-        Set-StageState -State $State -Stage $Stage -Status "started" -CompletedRepos $completedRepos
-        Save-DailyState -State $State
+            $active.RemoveAt($i)
+            $repo = $job.Repo
+
+            if ($timedOut) {
+                & taskkill /T /F /PID $job.Proc.Id 2>&1 | Out-Null
+                $timeoutLine = "--- Timestamp: $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')) | Stage: $Stage | Repo: $repo | TIMEOUT after $effectiveTimeout min ---"
+                Add-Content -Path $job.LogPath -Value $timeoutLine -Encoding UTF8
+                Write-Log "Claude stage '$Stage' timed out on '$repo' after $effectiveTimeout min." "ERROR"
+                $wtError = $null
+                if ($Stage -eq "developer") {
+                    $wtIssues = Get-AgentWorktreeIssues -RepoPath $repo
+                    if ($wtIssues) {
+                        Write-Log "WARN: Worktree issues remain in $($wtIssues.Path) after timeout; preserving worktree. $($wtIssues.Summary)" "WARN"
+                        $wtError = " Leftover/uncommitted state preserved in $($wtIssues.Path)."
+                    } else {
+                        Remove-StaleAgentWorktree -RepoPath $repo
+                    }
+                } elseif ($Stage -eq "tester") {
+                    Remove-StaleAgentWorktree -RepoPath $repo
+                }
+                $stopLaunching = $true
+                if (-not $firstFailure) {
+                    $firstFailure = @{ Status = "FAILED"; RetryAfter = $null; Error = "Stage '$Stage' timed out after $effectiveTimeout minutes on '$repo'.$wtError" }
+                }
+                continue
+            }
+
+            $stdout = $job.StdoutTask.GetAwaiter().GetResult()
+            $stderr = $job.StderrTask.GetAwaiter().GetResult()
+            $combined = "--- Timestamp: $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')) | Stage: $Stage | Repo: $repo | Exit: $($job.Proc.ExitCode) ---`n$stdout`n$stderr"
+            Add-Content -Path $job.LogPath -Value $combined -Encoding UTF8
+            Write-Log "Claude stage '$Stage' finished '$repo' (exit=$($job.Proc.ExitCode))."
+
+            $checkWorktreeRepos = if ($Stage -in @('developer','tester')) { @($repo) } else { @() }
+            $cleanupWorktreeRepos = if ($Stage -in @('developer','tester')) { @($repo) } else { @() }
+            $quotaCheckText = if ($job.Proc.ExitCode -ne 0) { "$stderr`n$stdout" } else { '' }
+            $postRunErrors = if ($job.Proc.ExitCode -ne 0) {
+                $tail = $combined.Substring([Math]::Max(0, $combined.Length - 1000))
+                @("Agent exited with non-zero exit code $($job.Proc.ExitCode). Recent output:`n$tail")
+            } else { @() }
+            $remediateScriptBlock = {
+                param($prompt)
+                $remTimeout = [Math]::Min(15, $effectiveTimeout)
+                return Invoke-ClaudeErrorRemediation -RepoPath $repo -ClaudeExe $claudeExe -Tools $tools -LogPath $job.LogPath -Stage $Stage -Prompt $prompt -TimeoutMinutes $remTimeout -TargetDescription "repository '$repo'"
+            }
+
+            $postResult = Invoke-PostRunCheckAndRemediate `
+                -Stage $Stage `
+                -TargetDescription "repository '$repo'" `
+                -CheckWorktreeRepos $checkWorktreeRepos `
+                -CleanupWorktreeRepos $cleanupWorktreeRepos `
+                -QuotaCheckText $quotaCheckText `
+                -PostRunErrors $postRunErrors `
+                -DefaultHourlyWaitMinutes $DefaultHourlyWaitMinutes `
+                -Remediate $remediateScriptBlock
+
+            if ($postResult.Status -eq 'QUOTA_WAIT') {
+                $stopLaunching = $true
+                if (-not $firstFailure) {
+                    $firstFailure = @{ Status = "QUOTA_WAIT"; RetryAfter = $postResult.RetryAfter; Error = $postResult.Error }
+                }
+                continue
+            }
+            if ($postResult.Status -eq 'FAILED') {
+                $stopLaunching = $true
+                if (-not $firstFailure) {
+                    $firstFailure = @{ Status = "FAILED"; RetryAfter = $null; Error = $postResult.Error }
+                }
+                continue
+            }
+
+            [string[]]$completedRepos = @($completedRepos) + @($repo)
+            Set-StageState -State $State -Stage $Stage -Status "started" -CompletedRepos $completedRepos
+            Save-DailyState -State $State
+        }
+    }
+
+    if ($firstFailure) {
+        return @{ Status = $firstFailure.Status; ConversationId = $null; TranscriptLineCounts = @{}; CompletedRepos = $completedRepos; RetryAfter = $firstFailure.RetryAfter; Error = $firstFailure.Error }
     }
 
     return @{ Status = "COMPLETED"; ConversationId = $null; TranscriptLineCounts = @{}; CompletedRepos = $completedRepos; RetryAfter = $null; Error = $null }
@@ -996,92 +1455,69 @@ function Invoke-Stage {
         }
     }
 
-    $metaFailures = 0
-    $maxMetaFailures = 5
-    $terminalState = $null
-    $metaErrorText = ""
-    $idleConfirmations = 0
-    $deadline = [DateTimeOffset]::Now.AddMinutes($StageTimeoutMinutes)
-
-    while ($true) {
-        if ([DateTimeOffset]::Now -ge $deadline) {
-            $metaErrorText = "Stage exceeded its $StageTimeoutMinutes-minute timeout."
-            $terminalState = "TIMEOUT"
-            break
-        }
-        Start-Sleep -Seconds $PollIntervalSeconds
-        $metaInfo = Get-ConversationStatus -ConversationId $convId
-
-        if ($metaInfo.Error) {
-            $qMeta = Get-QuotaStatus -Text $metaInfo.Error
-            if ($qMeta.Hit) {
-                $metaErrorText = $metaInfo.Error
-                $terminalState = "QUOTA"
-                break
-            }
-        }
-
-        if ($metaInfo.Error -or [string]::IsNullOrWhiteSpace($metaInfo.RunState)) {
-            $metaFailures++
-            $errDetail = if ($metaInfo.Error) { $metaInfo.Error } else { "missing runState" }
-            Write-Log "Status check failed for '$Stage' ($convId) ($metaFailures/$maxMetaFailures): $errDetail" "WARN"
-            if ($metaFailures -ge $maxMetaFailures) {
-                $metaErrorText = $errDetail
-                $terminalState = "META_ERROR"
-                break
-            }
-            continue
-        }
-
-        $metaFailures = 0
-        if ($metaInfo.RunState -eq "RUN_STATE_RUNNING" -or $metaInfo.RunState -eq "RUN_STATE_CANCELLING") {
-            $idleConfirmations = 0
-            continue
-        }
-
-        if ($metaInfo.RunState -eq "RUN_STATE_IDLE") {
-            $childStatus = Get-ChildConversationsStatus -ConversationId $convId
-            if ($childStatus.Error) {
-                $metaFailures++
-                Write-Log "Child status check failed for '$Stage' ($convId) ($metaFailures/$maxMetaFailures): $($childStatus.Error)" "WARN"
-                if ($metaFailures -ge $maxMetaFailures) {
-                    $metaErrorText = $childStatus.Error
-                    $terminalState = "META_ERROR"
-                    break
-                }
-                continue
-            }
-            if ($childStatus.RunningCount -gt 0) {
-                $idleConfirmations = 0
-                continue
-            }
-            $idleConfirmations++
-            if ($idleConfirmations -lt 2) {
-                Start-Sleep -Seconds 5
-                continue
-            }
-        }
-
-        $terminalState = $metaInfo.RunState
-        break
-    }
+    $pollResult = Wait-ConversationCompletion -ConversationId $convId -Stage $Stage -PollIntervalSeconds $PollIntervalSeconds -TimeoutMinutes $StageTimeoutMinutes
+    $terminalState = $pollResult.TerminalState
+    $metaErrorText = $pollResult.ErrorText
 
     $transcript = Get-ConversationTranscriptText -ConversationId $convId -StartLineCounts $startLineCounts
     $combined = (@($metaErrorText, $transcript) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join "`n"
-    $quota = Get-QuotaStatus -Text $combined
     $latestLineCounts = Get-TranscriptLineCounts -ConversationId $convId
 
-    if ($quota.Hit) {
-        $retryAfter = Get-QuotaRetryAfter -Quota $quota -DefaultHourlyWaitMinutes $DefaultHourlyWaitMinutes
-        $resetDetail = if ($retryAfter) { "Will resume after $retryAfter." } else { "No reset time was reported; waiting for a manual resume." }
-        Write-Log "$($quota.Type.ToUpperInvariant()) quota hit during '$Stage' ($convId): $($quota.RawMatch). Saving progress. $resetDetail" "WARN"
-        return @{ Status = "QUOTA_WAIT"; ConversationId = $convId; TranscriptLineCounts = $latestLineCounts; RetryAfter = $retryAfter; Error = $quota.RawMatch; CompletedRepos = @($StageState.completed_repos) }
+    $checkWorktreeRepos = if ($Stage -in @('developer','tester')) { $Repositories } else { @() }
+    $cleanupWorktreeRepos = if ($Stage -in @('developer','tester')) { $Repositories } else { @() }
+    $quotaCheckText = $combined
+    $postRunErrors = if ($terminalState -ne 'RUN_STATE_IDLE') {
+        $errMsg = if ($metaErrorText) { $metaErrorText } else { "Ended in non-idle state '$terminalState'" }
+        @($errMsg)
+    } else { @() }
+    $remediateScriptBlock = {
+        param($prompt)
+        $sendRes = Invoke-AgentApi @("send-message", "--title=Remediation for $Stage", $convId, $prompt)
+        if ($sendRes.ExitCode -ne 0) {
+            return @{ Success = $false; TimedOut = $false; Output = $sendRes.Output; Error = "Failed to send remediation message (exit=$($sendRes.ExitCode)): $($sendRes.Output)"; TranscriptLineCounts = $latestLineCounts }
+        }
+        $remTimeout = [Math]::Min(15, $StageTimeoutMinutes)
+        $remPoll = Wait-ConversationCompletion -ConversationId $convId -Stage $Stage -PollIntervalSeconds $PollIntervalSeconds -TimeoutMinutes $remTimeout
+        $remLineCounts = Get-TranscriptLineCounts -ConversationId $convId
+        $remTranscript = Get-ConversationTranscriptText -ConversationId $convId -StartLineCounts $latestLineCounts
+        $remCombined = (@($remPoll.ErrorText, $remTranscript) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join "`n"
+        $err = $null
+        if ($remPoll.TerminalState -ne 'RUN_STATE_IDLE') {
+            $err = if ($remPoll.ErrorText) { $remPoll.ErrorText } else { "Ended in non-idle state '$($remPoll.TerminalState)'" }
+        }
+        return @{
+            Success = ($remPoll.TerminalState -eq 'RUN_STATE_IDLE')
+            TimedOut = ($remPoll.TerminalState -eq 'TIMEOUT')
+            Output = $remCombined
+            Error = $err
+            TranscriptLineCounts = $remLineCounts
+        }
     }
 
-    if ($terminalState -ne "RUN_STATE_IDLE") {
-        $errMsg = if ($metaErrorText) { $metaErrorText } else { "Ended in non-idle state '$terminalState'" }
-        Write-Log "Stage '$Stage' ($convId) ended in non-idle state '$terminalState'." "ERROR"
-        return @{ Status = "FAILED"; ConversationId = $convId; TranscriptLineCounts = $latestLineCounts; RetryAfter = $null; Error = $errMsg; CompletedRepos = @($StageState.completed_repos) }
+    $postResult = Invoke-PostRunCheckAndRemediate `
+        -Stage $Stage `
+        -TargetDescription "stage '$Stage' across $($Repositories.Count) repository(ies)" `
+        -CheckWorktreeRepos $checkWorktreeRepos `
+        -CleanupWorktreeRepos $cleanupWorktreeRepos `
+        -QuotaCheckText $quotaCheckText `
+        -PostRunErrors $postRunErrors `
+        -DefaultHourlyWaitMinutes $DefaultHourlyWaitMinutes `
+        -Remediate $remediateScriptBlock
+
+    # Update transcript line counts from remediation result if present
+    if ($postResult.RemediationResult -and $postResult.RemediationResult.TranscriptLineCounts) {
+        $latestLineCounts = $postResult.RemediationResult.TranscriptLineCounts
+    }
+
+    if ($postResult.Status -eq 'QUOTA_WAIT') {
+        $resetDetail = if ($postResult.RetryAfter) { "Will resume after $($postResult.RetryAfter)." } else { "No reset time was reported; waiting for a manual resume." }
+        Write-Log "$($postResult.Error) quota hit during '$Stage' ($convId). Saving progress. $resetDetail" "WARN"
+        return @{ Status = "QUOTA_WAIT"; ConversationId = $convId; TranscriptLineCounts = $latestLineCounts; RetryAfter = $postResult.RetryAfter; Error = $postResult.Error; CompletedRepos = @($StageState.completed_repos) }
+    }
+
+    if ($postResult.Status -eq 'FAILED') {
+        Write-Log "Stage '$Stage' ($convId) post-run check failed." "ERROR"
+        return @{ Status = "FAILED"; ConversationId = $convId; TranscriptLineCounts = $latestLineCounts; RetryAfter = $null; Error = $postResult.Error; CompletedRepos = @($StageState.completed_repos) }
     }
 
     Write-Log "Stage '$Stage' ($convId) completed successfully."
@@ -1098,6 +1534,7 @@ function Test-PipelinePrerequisites {
     if (-not $Config.repositories -or @($Config.repositories).Count -eq 0) { $errors += "config.repositories must contain at least one repository." }
     if (-not $Config.poll_interval_seconds -or [int]$Config.poll_interval_seconds -le 0) { $errors += "config.poll_interval_seconds must be positive." }
     if (-not $Config.stage_timeout_minutes -or [int]$Config.stage_timeout_minutes -le 0) { $errors += "config.stage_timeout_minutes must be positive." }
+    if ($Config.PSObject.Properties["per_repo_timeout_minutes"] -and [int]$Config.per_repo_timeout_minutes -le 0) { $errors += "config.per_repo_timeout_minutes must be positive." }
     if (-not $Config.default_hourly_wait_minutes -or [int]$Config.default_hourly_wait_minutes -le 0) { $errors += "config.default_hourly_wait_minutes must be positive." }
     if (-not $Config.max_parallel_subagents -or [int]$Config.max_parallel_subagents -le 0) { $errors += "config.max_parallel_subagents must be positive." }
 
@@ -1351,12 +1788,15 @@ try {
             $claudeSummary = ""
         }
 
+        $repoTimeout = if ($config.PSObject.Properties["per_repo_timeout_minutes"] -and $config.per_repo_timeout_minutes) { [int]$config.per_repo_timeout_minutes } else { [int]$config.stage_timeout_minutes }
         $result = if ($runner -eq "claude") {
             Invoke-ClaudeStage `
                 -Stage $stage `
                 -PromptPath $promptPath `
                 -Repositories $stageRepos `
                 -StageTimeoutMinutes ([int]$config.stage_timeout_minutes) `
+                -RepoTimeoutMinutes $repoTimeout `
+                -MaxParallel $maxParallel `
                 -DefaultHourlyWaitMinutes ([int]$config.default_hourly_wait_minutes) `
                 -StageState $stageState `
                 -State $state `
