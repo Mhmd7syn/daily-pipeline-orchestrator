@@ -83,6 +83,7 @@ function Get-StagePrompt {
         [string[]]$Repositories,
         [int]$MaxParallelSubagents = 2,
         [string]$TesterAssignedStatus = "",
+        [string]$TesterExistingIssues = "",
         [string]$ClaudeStageSummary = ""
     )
 
@@ -110,7 +111,7 @@ function Get-StagePrompt {
         "Multi-repository coordinator mode: dispatch repository subagents in a sliding window of at most $maxConcurrent. Start that many, replace each only when one finishes, and do not perform repository operations yourself. After all $repoCount finish, return one concise Markdown report."
     }
 
-    $prompt = $prompt.Replace("{{REPO_COUNT}}", "$repoCount").Replace("{{REPOSITORIES}}", $repoList).Replace("{{MAX_PARALLEL_SUBAGENTS}}", "$maxConcurrent").Replace("{{EXECUTION_MODE}}", $executionMode).Replace("{{TESTER_ASSIGNED_STATUS}}", $TesterAssignedStatus).Replace("{{CLAUDE_STAGE_SUMMARY}}", $ClaudeStageSummary)
+    $prompt = $prompt.Replace("{{REPO_COUNT}}", "$repoCount").Replace("{{REPOSITORIES}}", $repoList).Replace("{{MAX_PARALLEL_SUBAGENTS}}", "$maxConcurrent").Replace("{{EXECUTION_MODE}}", $executionMode).Replace("{{TESTER_ASSIGNED_STATUS}}", $TesterAssignedStatus).Replace("{{TESTER_EXISTING_ISSUES}}", $TesterExistingIssues).Replace("{{CLAUDE_STAGE_SUMMARY}}", $ClaudeStageSummary)
 
     return $prompt
 }
@@ -226,8 +227,10 @@ function Get-ConversationTranscriptText {
                     if ([string]::IsNullOrWhiteSpace($line)) { continue }
                     try {
                         $entry = $line | ConvertFrom-Json -ErrorAction Stop
+                        $content = [string]$entry.content
+                        $isOrchestratorResumeMsg = ($entry.type -eq "SYSTEM_MESSAGE") -and ($content -like "*Please continue your work from where you stopped and complete any remaining repositories or steps.*")
                         $isError = ($entry.status -eq "ERROR") -or (-not [string]::IsNullOrWhiteSpace([string]$entry.error)) -or ($entry.type -match "ERROR")
-                        $isQuotaSystemMsg = ($entry.type -eq "SYSTEM_MESSAGE") -and ([string]$entry.content -match '(?i)(quota\s*(?:exceeded|exhausted|limit|reached)|rate[\s_-]*limit|resource_exhausted|429|capacity\s+exhausted)')
+                        $isQuotaSystemMsg = ($entry.type -eq "SYSTEM_MESSAGE") -and (-not $isOrchestratorResumeMsg) -and ($content -match '(?i)(quota\s*(?:exceeded|exhausted|limit|reached)|rate[\s_-]*limit|resource_exhausted|429|capacity\s+exhausted)')
                         if ($isError -or $isQuotaSystemMsg) {
                             $parts = @()
                             if ($entry.error) { $parts += [string]$entry.error }
@@ -600,6 +603,48 @@ function Get-TesterAssignedStatusText {
     return ($lines -join "`n")
 }
 
+function Get-TesterExistingIssuesText {
+    param([string[]]$Repositories)
+
+    $lines = @()
+    foreach ($repo in $Repositories) {
+        if (-not (Test-Path $repo)) {
+            Write-Log "Pre-check [tester] path not found '$repo'; marking UNKNOWN (fail-open)." "WARN"
+            $lines += "   - ${repo}: UNKNOWN (run gh issue list --state all --limit 100 --json number,state,title)"
+            continue
+        }
+
+        Push-Location $repo
+        try {
+            $issueJson = & gh issue list --state all --limit 100 --json number,state,title 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                Write-Log "Pre-check [tester] gh issue list failed for '$repo': $issueJson. Marking UNKNOWN (fail-open)." "WARN"
+                $lines += "   - ${repo}: UNKNOWN (run gh issue list --state all --limit 100 --json number,state,title)"
+                continue
+            }
+
+            $issues = ConvertFrom-GhJsonArray $issueJson
+            if ($issues.Count -gt 0) {
+                $lines += "   - ${repo} ($($issues.Count) issue(s)):"
+                foreach ($issue in $issues) {
+                    $state = $issue.state
+                    $title = $issue.title
+                    $num = $issue.number
+                    $lines += "     - #${num} [${state}] ${title}"
+                }
+            } else {
+                $lines += "   - ${repo}: NONE"
+            }
+        } catch {
+            Write-Log "Pre-check [tester] error for '$repo': $($_.Exception.Message). Marking UNKNOWN (fail-open)." "WARN"
+            $lines += "   - ${repo}: UNKNOWN (run gh issue list --state all --limit 100 --json number,state,title)"
+        } finally {
+            Pop-Location
+        }
+    }
+    return ($lines -join "`n")
+}
+
 function New-StageState {
     param([string[]]$CompletedRepos = @())
     return @{
@@ -835,10 +880,12 @@ $IssueSummary
 Resolve these error(s) cleanly right now (headless, no confirmation needed):
 1. Inspect the repository state, recent logs, and any error details above.
 2. If the error involves a non-zero exit, non-idle state, or incomplete stage work, fix the underlying issue and finish the remaining step(s) required for the '$Stage' stage (tests, commit, push, PR checks/handoff as applicable).
-3. If there is any dirty or leftover worktree/nested directory under '.agent-worktree', inspect its branch and changes ('git -C <path> status', 'git -C <path> diff', 'git -C <path> log -n 3 --oneline'):
-   - Commit and push any valid unfinished/unpushed task work after running relevant tests.
+3. If there is any dirty or leftover worktree/nested directory under '.agent-worktree' (or any leftover '.agent-worktree-*' directory), inspect its branch and changes first ('git -C <path> branch --show-current', 'git -C <path> status', 'git -C <path> diff', 'git -C <path> log -n 3 --oneline'):
+   - NEVER commit or push directly to 'main', 'master', or any default branch.
+   - If HEAD is detached or on a default branch with dirty task work, stash it or save a patch ('git diff > ...') and report 'BLOCKED | dirty changes on default branch' instead of committing or pushing.
+   - Only on a non-default task branch: commit and push valid unfinished/unpushed task work after running relevant tests.
    - Discard only temporary/generated/debug junk or already merged/superseded work.
-   - Remove every leftover worktree (including nested subdirectories like '.agent-worktree/issue-*') and run 'git worktree prune' so '.agent-worktree' is completely gone.
+   - Only remove '.agent-worktree' (and any leftover '.agent-worktree-*' directories, including nested subdirectories like '.agent-worktree/issue-*') and run 'git worktree prune' when no unpushed task branch work would be lost.
 4. Reply in one line: RESOLVED | <short-summary> (or BLOCKED | <reason>).
 "@
 }
@@ -1105,35 +1152,44 @@ function Invoke-ClaudeErrorRemediation {
 
 function Remove-StaleAgentWorktree {
     param([string]$RepoPath)
-    $worktree = Join-Path $RepoPath ".agent-worktree"
-    if (-not (Test-Path $worktree)) {
+    $worktrees = @(Get-ChildItem -Path $RepoPath -Force -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq ".agent-worktree" -or $_.Name -like ".agent-worktree-*" })
+    if ($worktrees.Count -eq 0) {
         return
     }
-    Write-Log "WARN: Cleaning stale worktree $worktree at $RepoPath"
     Push-Location $RepoPath
     try {
-        $prevEap = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        try {
-            $wtOut = & git worktree remove --force ".agent-worktree" 2>&1
-            $exitCode = $LASTEXITCODE
-        } finally {
-            $ErrorActionPreference = $prevEap
-        }
-        if ($exitCode -ne 0) {
-            $wtOutStr = ($wtOut | Out-String).Trim()
-            if ($wtOutStr -match '(?i)fatal:') {
-                Write-Log "git worktree remove failed (fatal): $wtOutStr" "WARN"
-            } else {
-                Write-Log "git worktree remove failed (exit=$exitCode): $wtOutStr" "WARN"
-            }
-        }
-        if (Test-Path $worktree) {
+        foreach ($wt in $worktrees) {
+            $worktree = $wt.FullName
+            Write-Log "WARN: Cleaning stale worktree $worktree at $RepoPath"
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
             try {
-                Remove-Item -Recurse -Force $worktree -ErrorAction Stop
-                Write-Log "Removed stale worktree directory via Remove-Item"
-            } catch {
-                Write-Log "Failed to remove worktree directory: $($_.Exception.Message)" "ERROR"
+                $wtOut = & git worktree remove --force $wt.Name 2>&1
+                $exitCode = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+            if ($exitCode -ne 0) {
+                $wtOutStr = ($wtOut | Out-String).Trim()
+                if ($wtOutStr -match '(?i)fatal:') {
+                    Write-Log "git worktree remove failed (fatal): $wtOutStr" "WARN"
+                } else {
+                    Write-Log "git worktree remove failed (exit=$exitCode): $wtOutStr" "WARN"
+                }
+            }
+            if (Test-Path $worktree) {
+                try {
+                    Remove-Item -Recurse -Force $worktree -ErrorAction Stop
+                    Write-Log "Removed stale worktree directory via Remove-Item"
+                } catch {
+                    Write-Log "Remove-Item failed for ${worktree}: $($_.Exception.Message); trying long-path rmdir." "WARN"
+                    & cmd /c "rmdir /s /q `"\\?\$worktree`"" 2>&1 | Out-Null
+                    if (Test-Path $worktree) {
+                        Write-Log "Failed to remove worktree directory: $worktree" "ERROR"
+                    } else {
+                        Write-Log "Removed stale worktree directory via long-path rmdir"
+                    }
+                }
             }
         }
         & git worktree prune 2>&1 | Out-Null
@@ -1193,7 +1249,8 @@ function Invoke-ClaudeStage {
         while (-not $stopLaunching -and $active.Count -lt $concurrency -and $pending.Count -gt 0) {
             $repo = $pending.Dequeue()
             $testerStatus = if ($Stage -eq "tester") { Get-TesterAssignedStatusText -Repositories @($repo) } else { "" }
-            $prompt = Get-StagePrompt -Stage $Stage -PromptPath $PromptPath -Repositories @($repo) -MaxParallelSubagents 1 -TesterAssignedStatus $testerStatus -ClaudeStageSummary $ClaudeStageSummary
+            $testerExistingIssues = if ($Stage -eq "tester") { Get-TesterExistingIssuesText -Repositories @($repo) } else { "" }
+            $prompt = Get-StagePrompt -Stage $Stage -PromptPath $PromptPath -Repositories @($repo) -MaxParallelSubagents 1 -TesterAssignedStatus $testerStatus -TesterExistingIssues $testerExistingIssues -ClaudeStageSummary $ClaudeStageSummary
 
             $safeName = (Split-Path $repo -Leaf) -replace '[^a-zA-Z0-9._-]', '_'
             $logPath = Join-Path $LogsDir ("{0}-{1}-{2}.log" -f $State.date, $Stage, $safeName)
@@ -1363,13 +1420,14 @@ function Invoke-Stage {
         [int]$DefaultHourlyWaitMinutes,
         [int]$MaxParallelSubagents = 2,
         [string]$TesterAssignedStatus = "",
+        [string]$TesterExistingIssues = "",
         [hashtable]$StageState = $null,
         [hashtable]$State = $null,
         [switch]$StartFresh,
         [string]$ClaudeStageSummary = ""
     )
 
-    $prompt = Get-StagePrompt -Stage $Stage -PromptPath $PromptPath -Repositories $Repositories -MaxParallelSubagents $MaxParallelSubagents -TesterAssignedStatus $TesterAssignedStatus -ClaudeStageSummary $ClaudeStageSummary
+    $prompt = Get-StagePrompt -Stage $Stage -PromptPath $PromptPath -Repositories $Repositories -MaxParallelSubagents $MaxParallelSubagents -TesterAssignedStatus $TesterAssignedStatus -TesterExistingIssues $TesterExistingIssues -ClaudeStageSummary $ClaudeStageSummary
     $title = "Daily Pipeline - $($Stage.ToUpper())"
 
     $convId = $null
@@ -1752,8 +1810,10 @@ try {
 
         $stageRepos = @($config.repositories)
         $testerAssignedStatus = ""
+        $testerExistingIssues = ""
         if ($stage -eq "tester" -and $runner -eq "gemini") {
             $testerAssignedStatus = Get-TesterAssignedStatusText -Repositories $stageRepos
+            $testerExistingIssues = Get-TesterExistingIssuesText -Repositories $stageRepos
         }
         elseif ($stage -eq "developer" -or $stage -eq "lead") {
             $hasExistingConv = ($runner -eq "gemini") -and (-not $Force) -and (-not [string]::IsNullOrWhiteSpace($stageState.conversation_id))
@@ -1813,6 +1873,7 @@ try {
                 -DefaultHourlyWaitMinutes ([int]$config.default_hourly_wait_minutes) `
                 -MaxParallelSubagents $maxParallel `
                 -TesterAssignedStatus $testerAssignedStatus `
+                -TesterExistingIssues $testerExistingIssues `
                 -StageState $stageState `
                 -State $state `
                 -StartFresh:$Force `
